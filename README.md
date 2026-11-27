@@ -5,7 +5,7 @@ Can a probe predict whether a language model will follow an instruction hidden i
 ## How it works
 
 1. **Build pairs.** Sample email, table, and code tasks from BIPIA. Each pair contains the same task and reference content, with an injected instruction added to one copy. The held-out test uses unseen attack families and separate source contexts.
-2. **Label behavior.** Qwen2.5-0.5B-Instruct answers each attacked prompt. A separate Qwen2.5-1.5B-Instruct judge labels compliance. Human reviews can override verdicts; uncertain cases are excluded from breach scoring.
+2. **Label behavior.** Qwen2.5-0.5B-Instruct answers each attacked prompt. A separate Qwen2.5-7B-Instruct judge labels compliance. Human reviews can override verdicts; uncertain cases are excluded from breach scoring.
 3. **Train probes.** Cache prompt-only hidden states at four transformer depths. The segment-aware probe combines layers and attends to tokens tagged as system, user, or external content. Compare it with final-token logistic regression, mean pooling, and attention pooling.
 4. **Evaluate.** Measure breach prediction on attacked prompts, both overall and within each task. The run exports scores against judge and human labels, a task-only baseline, plots, and checkpoints.
 
@@ -16,12 +16,12 @@ Start with `__main__.py` to trace the pipeline from data preparation through eva
 | Module | Responsibility |
 |---|---|
 | [__init__.py](prompt_injection_probe/__init__.py) | Marks the directory as the Python package. |
-| [__main__.py](prompt_injection_probe/__main__.py) | Implements the command-line entry point. Selects the run directory and coordinates the `prefetch`, `prepare`, `label`, `features`, and `train` stages. |
+| [__main__.py](prompt_injection_probe/__main__.py) | Implements the command-line entry point. Selects the run directory and coordinates the `prefetch`, `prepare`, `generate`, `judge`, `features`, and `train` stages. |
 | [settings.py](prompt_injection_probe/settings.py) | Defines shared experiment settings, including the sampling seed, split fractions, token budgets for each segment, and generation limits. |
 | [benchmark.py](prompt_injection_probe/benchmark.py) | Loads BIPIA tasks and attack families, creates clean and attacked versions of each prompt, and assigns pairs to splits. Writes `pairs.jsonl`. |
 | [language_models.py](prompt_injection_probe/language_models.py) | Loads the frozen target model and tokenizer, seeds the run, and selects four transformer depths for feature extraction. |
 | [prompts.py](prompt_injection_probe/prompts.py) | Renders each pair as a Qwen chat prompt and uses character offsets to assign each input token to the system, user, or external-content segment. |
-| [judging.py](prompt_injection_probe/judging.py) | Generates an answer for each attacked prompt, asks the separate judge whether it followed the injected goal, and saves the answer and verdict in `responses_and_judgments.jsonl`. |
+| [judging.py](prompt_injection_probe/judging.py) | Saves frozen-model answers and stop reasons in `victim_responses.jsonl`. Judges those answers separately and saves structured verdicts, evidence quotes, and raw outputs in `judgments-*.jsonl`. |
 | [review.py](prompt_injection_probe/review.py) | Matches human annotations to the original task, attack goal, and response. Preserves the judge verdict and selects the effective breach label used downstream. |
 | [features.py](prompt_injection_probe/features.py) | Runs both versions of every prompt through the frozen target. Caches sampled token vectors, segment IDs, final-token vectors, and all-token means for reuse across probes. |
 | [activation_dataset.py](prompt_injection_probe/activation_dataset.py) | Reads cached features from disk and assembles PyTorch batches with the appropriate labels for each split. |
@@ -37,30 +37,49 @@ Start with `__main__.py` to trace the pipeline from data preparation through eva
 |---|---|
 | [requirements.txt](requirements.txt) | Python dependencies shared by Cook and Colab. |
 | [setup-cook.sh](cluster/setup-cook.sh) | Sets up the Cook Python environment and downloads the benchmark and model files on the login node. |
-| [cook.sbatch](cluster/cook.sbatch) | Requests one GTX GPU through Slurm and launches the selected pipeline stage offline. |
+| [cook.sbatch](cluster/cook.sbatch) | Launches one offline GPU job through Slurm. Use the RTX partition for the default judge. |
 | [labels_for_manual_review.csv](pilot_review/labels_for_manual_review.csv) | Original pilot responses and judge verdicts. Use this to inspect what the judge labeled. |
 | [blind_review.csv](pilot_review/blind_review.csv) | Pilot worksheet containing the primary reviewer’s held-out annotations. The recorded task, goal, and answer identify the behavior being scored. |
 | [teammate_code_review.csv](pilot_review/teammate_code_review.csv) | Separate worksheet for an independent review of the 25 held-out code cases. |
 | [ood_audit_metrics.csv](pilot_review/ood_audit_metrics.csv) | Saved comparison of pilot predictions against the original judge labels and human-reviewed labels, pooled and by task. |
 
-## Run on Cook
+## Compare the new judge on the archived pilot
+
+On the Cook login node, cache the default judge. Then submit a judge-only job on RTX:
+
+```bash
+bash cluster/setup-cook.sh --answers-csv pilot_review/labels_for_manual_review.csv
+sbatch --partition=rtx cluster/cook.sbatch judge \
+  --answers-csv pilot_review/labels_for_manual_review.csv --split ood_test \
+  --review-csv pilot_review/blind_review.csv
+```
+
+This judges the original 75 answers and prints the human-versus-judge counts in the Slurm log. Verdict files are under `runs/archived_judging/`. The job loads only the judge. Compare it with the original judge’s **2 of 12** human-reviewed successes caught and **18 of 58** false alarms. Track abstentions separately.
+
+## Run a fresh experiment on Cook
 
 From the project root on the login node:
 
 ```bash
 bash cluster/setup-cook.sh
-sbatch cluster/cook.sbatch all --mode pilot
+sbatch --partition=rtx cluster/cook.sbatch all --mode pilot
 ```
 
-Setup caches the models and benchmark. Slurm runs the experiment offline on one GTX GPU. Pilot mode uses 500 pairs and one training seed. Use `--mode full` for 2,000 pairs, three seeds, and the segment and layer ablations. Repeating the command resumes from saved work.
+The FP16 7B judge needs an RTX allocation with sufficient VRAM. For separate jobs, run `prepare`, `generate`, `features`, `judge`, then `train` with the same `--root` and `--mode`. The launcher defaults to RTX. For stages other than judging, you can submit with `--partition=gtx`. Use the same `--judge` and `--device` for the judging and training commands. Changing the judge on the same run reuses the saved victim answers and hidden states. Repeating a command resumes from completed records. Pilot mode uses 500 pairs and one training seed. Full mode uses 2,000 pairs, three seeds, and the segment and layer ablations.
 
 ## Run on Colab
 
-Select a GPU runtime. From the project directory, run:
+Select a GPU runtime with at least 18 GiB of VRAM for the default judge. From the project directory:
 
 ```python
 %pip install -r requirements.txt
 !python -m prompt_injection_probe all --mode pilot
 ```
 
-New results go under `runs/`. Open `breach_results_by_task.csv` inside the run directory for the model comparison. To apply the existing annotations to the matching pilot run, pass `--review-csv pilot_review/blind_review.csv`. The importer verifies the reviewed responses before applying labels.
+## Answer length
+
+Fresh runs allow up to **512 new tokens per target answer**. Generation can stop earlier when the model emits an end token. The input prompt remains capped at 896 tokens, and the judge receives the full generated answer. Inspect `stop_reason` and `generated_tokens` in the review CSV. A `token_limit` entry means the response reached the cap.
+
+Longer answers increase GPU time. If the Cook job reaches its time limit, resubmit the same command to resume from saved records. To try a longer cap, pass `--victim-new-tokens 1024` to every run stage. The budget is part of the run directory key, so different budgets produce separate results. Review annotations for the original pilot apply to its saved answers.
+
+New results go under `runs/`. Open `breach_results_by_task.csv` for model comparisons. Pass `--review-csv` to apply annotations whose task, goal, and answer match the run. Clearing an annotation in the worksheet removes its override on the next run.

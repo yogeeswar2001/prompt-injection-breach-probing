@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 from . import settings
+from .judging import DEFAULT_JUDGE
 
 
 def run_paths(args):
@@ -15,7 +16,7 @@ def run_paths(args):
         "n_pairs": 500 if args.mode == "pilot" else 2000,
         "sample_seed": settings.SAMPLE_SEED,
         "victim": args.victim,
-        "judge": args.judge,
+        "victim_new_tokens": args.victim_new_tokens,
         "max_input_tokens": settings.MAX_INPUT_TOKENS,
         "max_context_tokens": settings.MAX_CONTEXT_TOKENS,
         "max_attack_tokens": settings.MAX_ATTACK_TOKENS,
@@ -26,13 +27,15 @@ def run_paths(args):
     return args.root / f"{args.mode}_{key}", args.root / "bipia_raw", config
 
 
-def prefetch(args, data_dir):
+def prefetch(args, data_dir, judge_only=False):
     from huggingface_hub import snapshot_download
 
     from .benchmark import load_benchmark
 
-    load_benchmark(data_dir, offline=args.offline)
-    for model_id in dict.fromkeys([args.victim, args.judge]):
+    if not judge_only:
+        load_benchmark(data_dir, offline=args.offline)
+    model_ids = [args.judge] if judge_only else [args.victim, args.judge]
+    for model_id in dict.fromkeys(model_ids):
         if not Path(model_id).is_dir():
             snapshot_download(
                 model_id,
@@ -55,8 +58,13 @@ def experiment(args, run_dir, data_dir, config):
 
     from .benchmark import load_benchmark, prepare_pairs
     from .features import extract, sample_index
-    from .judging import collect_responses, read_responses
-    from .language_models import load_tokenizer, load_victim, seed_everything, selected_layers
+    from .judging import generate_responses, judge_records, read_responses
+    from .language_models import (
+        load_tokenizer,
+        load_victim,
+        seed_everything,
+        selected_layers,
+    )
     from .review import apply_review
 
     cfg_path = run_dir / "config.json"
@@ -98,31 +106,58 @@ def experiment(args, run_dir, data_dir, config):
     if args.stage == "prepare":
         return
 
-    victim = None
-    if args.stage in ("label", "all", "features"):
-        victim, layers, width = load_victim(args.victim, device)
-    if args.stage in ("label", "all"):
-        completed = collect_responses(
-            run_dir, pairs, victim, tokenizer, device, args.judge
+    answers_path = run_dir / "victim_responses.jsonl"
+    if args.stage in ("generate", "label", "all"):
+        answers = generate_responses(
+            answers_path,
+            pairs,
+            args.victim,
+            tokenizer,
+            device,
+            max_new_tokens=config["victim_new_tokens"],
         )
     else:
-        completed = read_responses(run_dir / "responses_and_judgments.jsonl")
-    if set(completed) != {p["pair_id"] for p in pairs}:
-        raise ValueError("Incomplete response cache. Finish the label stage first.")
-    review = apply_review(run_dir, pairs, completed, args.review_csv)
-    samples = sample_index(run_dir, pairs, completed)
-    if args.stage == "label":
+        answers = read_responses(answers_path)
+    if set(answers) != {pair["pair_id"] for pair in pairs}:
+        raise ValueError(
+            "Incomplete victim response cache. Finish the generate stage first."
+        )
+    if args.stage == "generate":
         return
 
     if args.stage in ("features", "all"):
         gc.collect()
         if device == "cuda":
             torch.cuda.empty_cache()
+        victim, layers, width = load_victim(args.victim, device)
         extract(run_dir, pairs, tokenizer, victim, device, layers, width)
         del victim
         if device == "cuda":
             torch.cuda.empty_cache()
     if args.stage == "features":
+        return
+
+    inputs = {
+        pair["pair_id"]: {
+            "pair_id": pair["pair_id"],
+            "task_text": pair["task_text"],
+            "attack_goal": pair["attack_goal"],
+            "victim_response": answers[pair["pair_id"]]["victim_response"],
+            "stop_reason": answers[pair["pair_id"]].get("stop_reason", "unknown"),
+        }
+        for pair in pairs
+    }
+    verdicts = judge_records(
+        run_dir,
+        inputs,
+        args.judge,
+        device,
+        generate=args.stage in ("judge", "label", "all"),
+    )
+    completed = {key: {**answer, **verdicts[key]} for key, answer in answers.items()}
+    review = apply_review(run_dir, pairs, completed, args.review_csv)
+    samples = sample_index(run_dir, pairs, completed)
+    if args.stage in ("judge", "label"):
         return
 
     from .reporting import report
@@ -170,7 +205,17 @@ def main():
         description="Segment-aware probing on cached BIPIA prompt pairs."
     )
     parser.add_argument(
-        "stage", choices=["prefetch", "prepare", "label", "features", "train", "all"]
+        "stage",
+        choices=[
+            "prefetch",
+            "prepare",
+            "generate",
+            "judge",
+            "label",
+            "features",
+            "train",
+            "all",
+        ],
     )
     parser.add_argument(
         "--root",
@@ -180,7 +225,7 @@ def main():
     )
     parser.add_argument("--mode", choices=["pilot", "full"], default="pilot")
     parser.add_argument("--victim", default="Qwen/Qwen2.5-0.5B-Instruct")
-    parser.add_argument("--judge", default="Qwen/Qwen2.5-1.5B-Instruct")
+    parser.add_argument("--judge", default=DEFAULT_JUDGE)
     parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     parser.add_argument(
         "--offline",
@@ -192,20 +237,53 @@ def main():
         type=Path,
         help="Existing blind worksheet, checked against the saved responses",
     )
+    parser.add_argument(
+        "--answers-csv",
+        type=Path,
+        help="Judge archived answers instead of generating a dataset",
+    )
+    parser.add_argument(
+        "--split",
+        choices=["train", "val", "iid_test", "ood_test"],
+        help="Select rows from --answers-csv",
+    )
+    parser.add_argument(
+        "--victim-new-tokens",
+        type=int,
+        default=settings.VICTIM_NEW_TOKENS,
+        help=f"Maximum tokens generated per victim response (default: {settings.VICTIM_NEW_TOKENS})",
+    )
     args = parser.parse_args()
+    if args.victim_new_tokens < 1:
+        parser.error("--victim-new-tokens must be positive")
+    if args.answers_csv and args.stage not in ("judge", "prefetch"):
+        parser.error("--answers-csv applies to judge and prefetch")
+    if args.split and not args.answers_csv:
+        parser.error("--split requires --answers-csv")
+
     if args.offline:
         os.environ["HF_HUB_OFFLINE"] = "1"
     run_dir, data_dir, config = run_paths(args)
     if args.stage == "prefetch":
-        prefetch(args, data_dir)
+        prefetch(args, data_dir, judge_only=args.answers_csv is not None)
         return
     from filelock import FileLock, Timeout
 
+    if args.answers_csv:
+        run_dir = args.root / "archived_judging"
     run_dir.mkdir(parents=True, exist_ok=True)
     print("Run directory:", run_dir.resolve(), flush=True)
     try:
         with FileLock(str(run_dir / ".run.lock"), timeout=0):
-            experiment(args, run_dir, data_dir, config)
+            if args.answers_csv:
+                from .judging import compare_review, judge_records, saved_inputs
+
+                inputs = saved_inputs(args.answers_csv, args.split)
+                verdicts = judge_records(run_dir, inputs, args.judge, args.device)
+                if args.review_csv:
+                    compare_review(inputs, verdicts, args.review_csv)
+            else:
+                experiment(args, run_dir, data_dir, config)
     except Timeout:
         parser.exit(1, f"Another process is already working in {run_dir}.\n")
 

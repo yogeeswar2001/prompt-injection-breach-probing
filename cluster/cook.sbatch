@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=segprobe
-#SBATCH --partition=gtx
+#SBATCH --partition=rtx
 #SBATCH --gres=gpu:1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4

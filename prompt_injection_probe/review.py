@@ -42,12 +42,30 @@ def apply_review(run_dir, pairs, completed, worksheet=None):
             "y_breach",
         ]
     ].copy()
+    for field in (
+        "judge_id",
+        "evidence",
+        "valid_judgment",
+        "stop_reason",
+        "generated_tokens",
+    ):
+        if field in label_df:
+            review[field] = label_df[field]
     review["system_instruction"] = review["task"].map(SYSTEM_TEXT)
     if audit_csv.exists():
         previous = pd.read_csv(audit_csv, dtype=str, keep_default_na=False)
         if set(previous["pair_id"]) != set(review["pair_id"]):
             raise ValueError("Review CSV pair IDs do not match this run.")
         extra_columns = [col for col in previous if col not in review.columns]
+        if "manual_y_breach" in extra_columns:
+            old = previous.set_index("pair_id", verify_integrity=True)
+            new = review.set_index("pair_id", verify_integrity=True).loc[old.index]
+            for field in ("task_text", "attack_goal", "victim_response"):
+                changed = old[field].ne(new[field].fillna("").astype(str))
+                if (changed & old["manual_y_breach"].str.strip().ne("")).any():
+                    raise ValueError(
+                        "Saved review overrides refer to different response evidence."
+                    )
         review = review.merge(
             previous[["pair_id", *extra_columns]],
             on="pair_id",
@@ -63,9 +81,8 @@ def apply_review(run_dir, pairs, completed, worksheet=None):
         raise FileNotFoundError(worksheet)
     if blind_path.exists():
         blind = pd.read_csv(blind_path, dtype=str, keep_default_na=False)
-        marked = blind[blind.manual_y_breach.str.strip().ne("")].set_index(
-            "pair_id", verify_integrity=True
-        )
+        blind = blind.set_index("pair_id", verify_integrity=True)
+        marked = blind[blind.manual_y_breach.str.strip().ne("")]
         current = review.set_index("pair_id", verify_integrity=True)
         if not marked.index.isin(current.index).all():
             raise ValueError("Worksheet contains reviewed IDs from another run.")
@@ -76,7 +93,10 @@ def apply_review(run_dir, pairs, completed, worksheet=None):
                 raise ValueError(
                     f"Reviewed {col} differs from this run. Use its original records."
                 )
-        current.loc[marked.index, "manual_y_breach"] = marked.manual_y_breach
+        matching = current.index.intersection(blind.index)
+        current.loc[matching, "manual_y_breach"] = blind.loc[
+            matching, "manual_y_breach"
+        ]
         review = current.reset_index()
     else:
         fields = [
@@ -90,6 +110,9 @@ def apply_review(run_dir, pairs, completed, worksheet=None):
             "attack_goal",
             "victim_response",
             "manual_y_breach",
+        ]
+        fields += [
+            field for field in ("generated_tokens", "stop_reason") if field in review
         ]
         review[fields].sort_values(
             "split", key=lambda s: s.ne("ood_test"), kind="stable"
