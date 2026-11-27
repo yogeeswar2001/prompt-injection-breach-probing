@@ -12,8 +12,8 @@ import torch
 from sklearn.linear_model import LogisticRegression
 from tqdm import tqdm
 
-from .baselines import linear_baseline
 from .activation_dataset import get_loader as load_split
+from .baselines import linear_baseline
 from .metrics import safe_ap, safe_auc, score_all_splits
 from .prompts import SEGMENT_NAMES, prepare_input
 from .settings import SAMPLE_SEED, TASKS
@@ -132,6 +132,9 @@ def evaluate_tasks(run_dir, samples, review, all_probs):
     task_rates = train_attacks.groupby("task").y_breach.mean()
     label_audit = review.set_index("pair_id")
     task_rows = []
+    label_bases = [("effective", "effective_y_breach"), ("human_only", "human_label")]
+    if "y_breach" in label_audit:
+        label_bases.insert(0, ("original_judge", "y_breach"))
     for split in ["iid_test", "ood_test"]:
         split_samples = samples[samples.split == split].reset_index(drop=True)
         scores = {
@@ -147,11 +150,7 @@ def evaluate_tasks(run_dir, samples, review, all_probs):
                 split_samples.y_exist.eq(1), ["pair_id", "task"]
             ].copy()
             attacks["score"] = np.asarray(values)[split_samples.y_exist.eq(1)]
-            for basis, column in [
-                ("original_judge", "y_breach"),
-                ("effective", "effective_y_breach"),
-                ("human_only", "human_label"),
-            ]:
+            for basis, column in label_bases:
                 attacks["target"] = attacks.pair_id.map(label_audit[column])
                 for task in ["all", *TASKS]:
                     subset = attacks if task == "all" else attacks[attacks.task == task]

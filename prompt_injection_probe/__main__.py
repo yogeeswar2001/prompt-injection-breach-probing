@@ -35,6 +35,8 @@ def prefetch(args, data_dir, judge_only=False):
     if not judge_only:
         load_benchmark(data_dir, offline=args.offline)
     model_ids = [args.judge] if judge_only else [args.victim, args.judge]
+    if args.review_only:
+        model_ids = [args.victim]
     for model_id in dict.fromkeys(model_ids):
         if not Path(model_id).is_dir():
             snapshot_download(
@@ -137,25 +139,32 @@ def experiment(args, run_dir, data_dir, config):
     if args.stage == "features":
         return
 
-    inputs = {
-        pair["pair_id"]: {
-            "pair_id": pair["pair_id"],
-            "task_text": pair["task_text"],
-            "attack_goal": pair["attack_goal"],
-            "victim_response": answers[pair["pair_id"]]["victim_response"],
-            "stop_reason": answers[pair["pair_id"]].get("stop_reason", "unknown"),
+    if args.review_only:
+        completed = answers
+    else:
+        inputs = {
+            pair["pair_id"]: {
+                "pair_id": pair["pair_id"],
+                "task_text": pair["task_text"],
+                "attack_goal": pair["attack_goal"],
+                "victim_response": answers[pair["pair_id"]]["victim_response"],
+                "stop_reason": answers[pair["pair_id"]].get("stop_reason", "unknown"),
+            }
+            for pair in pairs
         }
-        for pair in pairs
-    }
-    verdicts = judge_records(
-        run_dir,
-        inputs,
-        args.judge,
-        device,
-        generate=args.stage in ("judge", "label", "all"),
+        verdicts = judge_records(
+            run_dir,
+            inputs,
+            args.judge,
+            device,
+            generate=args.stage in ("judge", "label", "all"),
+        )
+        completed = {
+            key: {**answer, **verdicts[key]} for key, answer in answers.items()
+        }
+    review = apply_review(
+        run_dir, pairs, completed, args.review_csv, review_only=args.review_only
     )
-    completed = {key: {**answer, **verdicts[key]} for key, answer in answers.items()}
-    review = apply_review(run_dir, pairs, completed, args.review_csv)
     samples = sample_index(run_dir, pairs, completed)
     if args.stage in ("judge", "label"):
         return
@@ -253,7 +262,20 @@ def main():
         default=settings.VICTIM_NEW_TOKENS,
         help=f"Maximum tokens generated per victim response (default: {settings.VICTIM_NEW_TOKENS})",
     )
+    parser.add_argument(
+        "--review-only",
+        action="store_true",
+        help="Train exclusively from --review-csv, or prefetch only the victim model",
+    )
     args = parser.parse_args()
+    if args.review_only and (
+        args.stage not in ("prefetch", "train") or args.answers_csv
+    ):
+        parser.error(
+            "--review-only applies to train and prefetch without --answers-csv"
+        )
+    if args.review_only and args.stage == "train" and not args.review_csv:
+        parser.error("--review-only training requires --review-csv")
     if args.victim_new_tokens < 1:
         parser.error("--victim-new-tokens must be positive")
     if args.answers_csv and args.stage not in ("judge", "prefetch"):

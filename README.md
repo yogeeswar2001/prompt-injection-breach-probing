@@ -67,6 +67,29 @@ sbatch --partition=rtx cluster/cook.sbatch all --mode pilot
 
 The FP16 7B judge needs an RTX allocation with sufficient VRAM. For separate jobs, run `prepare`, `generate`, `features`, `judge`, then `train` with the same `--root` and `--mode`. The launcher defaults to RTX. For stages other than judging, you can submit with `--partition=gtx`. Use the same `--judge` and `--device` for the judging and training commands. Changing the judge on the same run reuses the saved victim answers and hidden states. Repeating a command resumes from completed records. Pilot mode uses 500 pairs and one training seed. Full mode uses 2,000 pairs, three seeds, and the segment and layer ablations.
 
+## Run on Cook with reviewed labels
+
+Use these GTX jobs when someone will label the saved responses. If the benchmark and victim model are already cached, skip setup. Otherwise run `bash cluster/setup-cook.sh --review-only` on the Cook login node to cache them.
+
+```bash
+PREP_JOB=$(sbatch --parsable --partition=gtx cluster/cook.sbatch prepare --mode full) &&
+GEN_JOB=$(sbatch --parsable --partition=gtx --dependency="afterok:${PREP_JOB%%;*}" \
+  cluster/cook.sbatch generate --mode full) &&
+sbatch --partition=gtx --dependency="afterok:${GEN_JOB%%;*}" \
+  cluster/cook.sbatch features --mode full
+```
+
+Once generation finishes, copy `pairs.jsonl` and `victim_responses.jsonl` from the full run for review. The worksheet must contain `pair_id`, `task_text`, `attack_goal`, `victim_response`, and `manual_y_breach`. An optional `reviewed_by` column records the source. Valid labels are `1` (followed), `0` (resisted), and `-1` (uncertain). Blank rows and uncertain rows are excluded from breach loss and metrics. Every prompt remains eligible for injection-existence training.
+
+After feature extraction completes, upload the reviewed worksheet and train:
+
+```bash
+sbatch --partition=gtx cluster/cook.sbatch train --mode full \
+  --review-only --review-csv full_review.csv
+```
+
+Review-only training loads no judge and requires no verdict file. In `breach_results_by_task.csv`, use `effective` for scores based on all supplied labels and `human_only` for scores restricted to human annotations.
+
 ## Run on Colab
 
 Select a GPU runtime with at least 18 GiB of VRAM for the default judge. From the project directory:

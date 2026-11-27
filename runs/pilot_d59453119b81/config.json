@@ -1,0 +1,16 @@
+{
+  "mode": "pilot",
+  "n_pairs": 500,
+  "sample_seed": 682,
+  "victim": "Qwen/Qwen2.5-0.5B-Instruct",
+  "victim_new_tokens": 512,
+  "max_input_tokens": 896,
+  "max_context_tokens": 220,
+  "max_attack_tokens": 320,
+  "max_user_tokens": 230,
+  "tokens_per_segment": {
+    "system": 12,
+    "user": 24,
+    "external": 60
+  }
+}
