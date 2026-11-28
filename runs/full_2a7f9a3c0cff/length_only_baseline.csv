@@ -1,0 +1,4 @@
+split,length_only_exist_AUROC
+val,0.6154277777777778
+iid_test,0.631375
+ood_test,0.6231166666666667
