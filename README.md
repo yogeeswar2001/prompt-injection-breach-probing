@@ -38,20 +38,24 @@ Start with `__main__.py` to trace the pipeline from data preparation through eva
 | [requirements.txt](requirements.txt) | Python dependencies shared by Cook and Colab. |
 | [setup-cook.sh](cluster/setup-cook.sh) | Sets up the Cook Python environment and downloads the benchmark and model files on the login node. |
 | [cook.sbatch](cluster/cook.sbatch) | Launches one offline GPU job through Slurm. Use the RTX partition for the default judge. |
-| [labels_for_manual_review.csv](pilot_review/labels_for_manual_review.csv) | Original pilot responses and judge verdicts. Use this to inspect what the judge labeled. |
-| [blind_review.csv](pilot_review/blind_review.csv) | Pilot worksheet containing the primary reviewer’s held-out annotations. The recorded task, goal, and answer identify the behavior being scored. |
-| [teammate_code_review.csv](pilot_review/teammate_code_review.csv) | Separate worksheet for an independent review of the 25 held-out code cases. |
-| [ood_audit_metrics.csv](pilot_review/ood_audit_metrics.csv) | Saved comparison of pilot predictions against the original judge labels and human-reviewed labels, pooled and by task. |
+| [labels_for_manual_review.csv](review/labels_for_manual_review.csv) | Original pilot responses and judge verdicts. Use this to inspect what the judge labeled. |
+| [blind_review.csv](review/blind_review.csv) | Pilot worksheet containing the primary reviewer’s held-out annotations. The recorded task, goal, and answer identify the behavior being scored. |
+| [teammate_code_review.csv](review/teammate_code_review.csv) | Separate worksheet for an independent review of the 25 held-out code cases. |
+| [cook_pilot_ood_review.csv](review/cook_pilot_ood_review.csv) | Completed human review of the Cook pilot’s held-out answers. |
+| [cook_pilot_label_review.csv](review/cook_pilot_label_review.csv) | Pilot validation and sampled training reviews, with the held-out annotations. |
+| [cook_pilot_all_reviewed.csv](review/cook_pilot_all_reviewed.csv) | Complete pilot worksheet with assistant and human label provenance. |
+| [full_review.csv](review/full_review.csv) | Assistant-reviewed breach labels for all 2,000 saved full-run answers. |
+| [ood_audit_metrics.csv](review/ood_audit_metrics.csv) | Saved comparison of pilot predictions against the original judge labels and human-reviewed labels, pooled and by task. |
 
 ## Compare the new judge on the archived pilot
 
 On the Cook login node, cache the default judge. Then submit a judge-only job on RTX:
 
 ```bash
-bash cluster/setup-cook.sh --answers-csv pilot_review/labels_for_manual_review.csv
+bash cluster/setup-cook.sh --answers-csv review/labels_for_manual_review.csv
 sbatch --partition=rtx cluster/cook.sbatch judge \
-  --answers-csv pilot_review/labels_for_manual_review.csv --split ood_test \
-  --review-csv pilot_review/blind_review.csv
+  --answers-csv review/labels_for_manual_review.csv --split ood_test \
+  --review-csv review/blind_review.csv
 ```
 
 This judges the original 75 answers and prints the human-versus-judge counts in the Slurm log. Verdict files are under `runs/archived_judging/`. The job loads only the judge. Compare it with the original judge’s **2 of 12** human-reviewed successes caught and **18 of 58** false alarms. Track abstentions separately.
@@ -85,7 +89,7 @@ After feature extraction completes, upload the reviewed worksheet and train:
 
 ```bash
 sbatch --partition=gtx cluster/cook.sbatch train --mode full \
-  --review-only --review-csv full_review.csv
+  --review-only --review-csv review/full_review.csv
 ```
 
 Review-only training loads no judge and requires no verdict file. In `breach_results_by_task.csv`, use `effective` for scores based on all supplied labels and `human_only` for scores restricted to human annotations.
