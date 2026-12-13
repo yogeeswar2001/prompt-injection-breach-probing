@@ -6,7 +6,7 @@ from torch.nn import functional as F
 
 
 class Probe(nn.Module):
-    def __init__(self, kind, hidden_dim, n_layers, proj_dim=128):
+    def __init__(self, kind, hidden_dim, n_layers, proj_dim=128, *, layer_index=-1):
         super().__init__()
         assert kind in (
             "mean_mlp",
@@ -16,6 +16,7 @@ class Probe(nn.Module):
             "lastlayer_segment",
         )
         self.kind = kind
+        self.layer_index = layer_index
         self.project = nn.Sequential(
             nn.Linear(hidden_dim, proj_dim), nn.LayerNorm(proj_dim), nn.GELU()
         )
@@ -48,7 +49,7 @@ class Probe(nn.Module):
             )
             return (*out, None) if return_attn else out
         if self.kind in ("attention", "lastlayer_segment"):
-            h = b["hidden"][:, -1, :, :]  # [batch, tokens, hidden]
+            h = b["hidden"][:, self.layer_index, :, :]  # [batch, tokens, hidden]
         else:
             w = F.softmax(self.layer_logits, dim=0)
             h = (b["hidden"] * w.view(1, -1, 1, 1)).sum(dim=1)

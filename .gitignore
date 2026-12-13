@@ -1,1 +1,3 @@
 /runs/**/*.npy
+.DS_Store
+POSTER_BRIEF.md

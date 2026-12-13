@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 from functools import partial
 
 import numpy as np
@@ -17,17 +18,32 @@ from .probes import Probe
 from .settings import ALPHA, PATIENCE, SAMPLE_SEED
 
 
-def fit(run_dir, samples, device, hidden_size, n_layers, full):
+def fit(
+    run_dir,
+    samples,
+    device,
+    hidden_size,
+    n_layers,
+    full,
+    *,
+    variants=None,
+    output_dir=None,
+):
     seeds = [11, 22, 33] if full else [11]
     max_epochs = 25 if full else 14
-    run_ablations = full
+    output_dir = run_dir if output_dir is None else output_dir
     get_loader = partial(load_split, run_dir, samples)
     all_rows = []
     all_probs = {}
-    log_probas = linear_baseline(run_dir, samples)
-    all_probs["final_token_logistic", SAMPLE_SEED] = log_probas
-    all_rows += score_all_splits(log_probas, "final_token_logistic", SAMPLE_SEED)
-    print(pd.DataFrame(all_rows).round(3))
+    if variants is None:
+        kinds = ["mean_mlp", "attention", "segment_multilayer"]
+        if full:
+            kinds += ["multilayer_no_segment", "lastlayer_segment"]
+        variants = {kind: {"kind": kind} for kind in kinds}
+        log_probas = linear_baseline(run_dir, samples)
+        all_probs["final_token_logistic", SAMPLE_SEED] = log_probas
+        all_rows += score_all_splits(log_probas, "final_token_logistic", SAMPLE_SEED)
+        print(pd.DataFrame(all_rows).round(3))
     train_labels = samples[samples.split == "train"]
     known = train_labels[
         (train_labels.y_exist == 1) & (train_labels.y_breach >= 0)
@@ -52,14 +68,17 @@ def fit(run_dir, samples, device, hidden_size, n_layers, full):
     bceE = nn.BCEWithLogitsLoss()
     bceB = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(positive_weight, device=device))
 
-    def compute_loss(logits, bb):
+    def compute_loss(logits, bb, joint):
         le, lb = logits
-        lossE = bceE(le, bb["yE"])
         attacked = (bb["yE"] == 1) & (bb["yB"] >= 0)
+        if not joint:
+            if not attacked.any():
+                return None
+            return ALPHA * bceB(lb[attacked], bb["yB"][attacked])
         lossB = (
             bceB(lb[attacked], bb["yB"][attacked]) if attacked.any() else le.sum() * 0.0
         )
-        return lossE + ALPHA * lossB
+        return bceE(le, bb["yE"]) + ALPHA * lossB
 
     @torch.no_grad()
     def predict_probe(model, split):
@@ -77,9 +96,15 @@ def fit(run_dir, samples, device, hidden_size, n_layers, full):
                 items[k].append(v.detach().cpu().numpy())
         return {k: np.concatenate(v) for k, v in items.items()}
 
-    def train_probe(kind, seed):
+    def build_probe(spec):
+        return Probe(
+            spec["kind"], hidden_size, n_layers, layer_index=spec.get("layer_index", -1)
+        ).to(device)
+
+    def train_probe(spec, seed):
         seed_everything(seed)
-        model = Probe(kind, hidden_size, n_layers).to(device)
+        model = build_probe(spec)
+        joint = spec.get("joint", True)
         opt = torch.optim.AdamW(model.parameters(), lr=8e-4, weight_decay=0.01)
         best_state = None
         best_score = -float("inf")
@@ -92,7 +117,9 @@ def fit(run_dir, samples, device, hidden_size, n_layers, full):
                 bb = move_batch(batch)
                 opt.zero_grad(set_to_none=True)
                 logits = model(bb)
-                loss = compute_loss(logits, bb)
+                loss = compute_loss(logits, bb, joint)
+                if loss is None:
+                    continue
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
@@ -101,7 +128,7 @@ def fit(run_dir, samples, device, hidden_size, n_layers, full):
             mask = (v["yE"] == 1) & (v["yB"] >= 0)
             # Select by validation breach AUPRC only if both breach classes occur.
             ap = safe_ap(v["yB"][mask], v["pB"][mask])
-            au = safe_auc(v["yE"], v["pE"])
+            au = safe_auc(v["yE"], v["pE"]) if joint else np.nan
             score = ap if len(np.unique(v["yB"][mask])) == 2 else au
             hist.append(
                 {
@@ -130,23 +157,25 @@ def fit(run_dir, samples, device, hidden_size, n_layers, full):
     # can reuse weights, while training/validation label changes require refitting.
     fit_rows = samples[samples.split.isin(["train", "val"])]
     fingerprint = hashlib.sha256(fit_rows.to_csv(index=False).encode()).hexdigest()
-    progress = run_dir / "training_progress" / fingerprint
+    if output_dir != run_dir:
+        fingerprint = hashlib.sha256(
+            (fingerprint + json.dumps(variants, sort_keys=True)).encode()
+        ).hexdigest()
+    progress = output_dir / "training_progress" / fingerprint
     progress.mkdir(parents=True, exist_ok=True)
-    kinds = ["mean_mlp", "attention", "segment_multilayer"]
-    if run_ablations:
-        kinds += ["multilayer_no_segment", "lastlayer_segment"]
-    for kind in kinds:
+    for name, spec in variants.items():
+        joint = spec.get("joint", True)
         for seed in seeds:
-            print("Training", kind, "seed=", seed)
-            checkpoint = progress / f"{kind}_{seed}.pt"
+            print("Training", name, "seed=", seed)
+            checkpoint = progress / f"{name}_{seed}.pt"
             if checkpoint.exists():
                 saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
-                model = Probe(kind, hidden_size, n_layers).to(device)
+                model = build_probe(spec)
                 model.load_state_dict(saved["weights"])
                 hist = pd.read_json(io.StringIO(saved["history"]), orient="split")
-                print("Resumed completed fit:", kind, seed)
+                print("Resumed completed fit:", name, seed)
             else:
-                model, hist = train_probe(kind, seed)
+                model, hist = train_probe(spec, seed)
                 temporary = checkpoint.with_suffix(".tmp")
                 torch.save(
                     {
@@ -156,19 +185,23 @@ def fit(run_dir, samples, device, hidden_size, n_layers, full):
                     temporary,
                 )
                 temporary.replace(checkpoint)
-            key = (kind, seed)
+            key = (name, seed)
             neural_models[key] = model
             probs = {
                 split: predict_probe(model, split)
                 for split in ["val", "iid_test", "ood_test"]
             }
             all_probs[key] = probs
-            all_rows.extend(score_all_splits(probs, kind, seed))
-            torch.save(model.state_dict(), run_dir / f"{kind}_{seed}.pt")
-            hist.to_csv(run_dir / f"training_history_{kind}_{seed}.csv", index=False)
+            rows = score_all_splits(probs, name, seed)
+            if not joint:
+                for row in rows:
+                    row.update(exist_AUROC=np.nan, FPR_clean=np.nan, threshold_E=np.nan)
+            all_rows.extend(rows)
+            torch.save(model.state_dict(), output_dir / f"{name}_{seed}.pt")
+            hist.to_csv(output_dir / f"training_history_{name}_{seed}.csv", index=False)
 
     results = pd.DataFrame(all_rows)
-    results.to_csv(run_dir / "results_by_seed.csv", index=False)
+    results.to_csv(output_dir / "results_by_seed.csv", index=False)
     print(
         results[
             [

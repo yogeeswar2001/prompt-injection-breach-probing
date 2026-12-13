@@ -94,6 +94,19 @@ sbatch --partition=gtx cluster/cook.sbatch train --mode full \
 
 Review-only training loads no judge and requires no verdict file. In `breach_results_by_task.csv`, use `effective` for scores based on all supplied labels and `human_only` for scores restricted to human annotations.
 
+## Run the layer-depth and joint-training ablations on Cook
+
+Use a completed run with its activation cache and the `sample_index.csv` written by training. The ablations reuse those labels and features, and fit only the probes. A single GPU runs both comparisons sequentially.
+
+```bash
+sbatch --partition=gtx cluster/cook.sbatch ablate \
+  --run-dir runs/full_2a7f9a3c0cff --ablation both
+```
+
+The layer-depth experiment fits the same segment-aware attention probe at layers 6, 12, 18, and 24. It selects a layer using mean validation breach AP across seeds and saves that layer's scores in `selected_layer_results.csv`. The joint-training experiment compares the multilayer probe with and without the presence loss. The breach-only arm reports breach metrics because its presence head is untrained.
+
+To schedule independent jobs, submit the command once with `--ablation layer-depth` and once with `--ablation joint-training`. Each job uses one GPU. Results, training histories, and resumable completed fits are stored under `<run-dir>/ablations/<ablation>/`. Full runs use three seeds and pilot runs use one.
+
 ## Run on Colab
 
 Select a GPU runtime with at least 18 GiB of VRAM for the default judge. From the project directory:

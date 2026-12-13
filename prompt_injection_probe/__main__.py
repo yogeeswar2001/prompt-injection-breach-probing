@@ -223,6 +223,7 @@ def main():
             "label",
             "features",
             "train",
+            "ablate",
             "all",
         ],
     )
@@ -231,6 +232,13 @@ def main():
         type=Path,
         default=Path("runs"),
         help="Persistent parent directory for datasets and runs",
+    )
+    parser.add_argument(
+        "--run-dir", type=Path, help="Completed run directory for the ablate stage"
+    )
+    parser.add_argument(
+        "--ablation", choices=["both", "layer-depth", "joint-training"], default="both",
+        help="Probe comparisons to run during the ablate stage",
     )
     parser.add_argument("--mode", choices=["pilot", "full"], default="pilot")
     parser.add_argument("--victim", default="Qwen/Qwen2.5-0.5B-Instruct")
@@ -285,6 +293,20 @@ def main():
 
     if args.offline:
         os.environ["HF_HUB_OFFLINE"] = "1"
+    if args.stage == "ablate":
+        if args.run_dir is None:
+            parser.error("ablate requires --run-dir pointing to a completed run")
+        from filelock import Timeout
+
+        from .ablations import run_ablations
+
+        try:
+            run_ablations(args.run_dir, args.ablation, args.device)
+        except Timeout as exc:
+            parser.exit(1, f"Another ablation job holds {exc.lock_file}.\n")
+        return
+    if args.run_dir is not None or args.ablation != "both":
+        parser.error("--run-dir and --ablation apply only to the ablate stage")
     run_dir, data_dir, config = run_paths(args)
     if args.stage == "prefetch":
         prefetch(args, data_dir, judge_only=args.answers_csv is not None)
