@@ -6,7 +6,10 @@ from torch.nn import functional as F
 
 
 class Probe(nn.Module):
-    def __init__(self, kind, hidden_dim, n_layers, proj_dim=128, *, layer_index=-1):
+    def __init__(
+        self, kind, hidden_dim, n_layers, proj_dim=128, *,
+        layer_index=-1, pool_before_mixing=False,
+    ):
         super().__init__()
         assert kind in (
             "mean_mlp",
@@ -15,7 +18,10 @@ class Probe(nn.Module):
             "multilayer_no_segment",
             "lastlayer_segment",
         )
+        if pool_before_mixing and kind != "segment_multilayer":
+            raise ValueError("Pool-first fusion requires the multilayer segment probe.")
         self.kind = kind
+        self.pool_before_mixing = pool_before_mixing
         self.layer_index = layer_index
         self.project = nn.Sequential(
             nn.Linear(hidden_dim, proj_dim), nn.LayerNorm(proj_dim), nn.GELU()
@@ -48,15 +54,23 @@ class Probe(nn.Module):
                 self.breach_head(pooled).squeeze(-1),
             )
             return (*out, None) if return_attn else out
-        if self.kind in ("attention", "lastlayer_segment"):
-            h = b["hidden"][:, self.layer_index, :, :]  # [batch, tokens, hidden]
+        h = b["hidden"]
+        segment = b["segment"]
+        padding_mask = ~b["mask"].bool()
+        if self.pool_before_mixing:
+            # Treat each layer as a separate example for the shared attention modules.
+            batch_size, n_layers = h.shape[:2]
+            h = h.flatten(0, 1)
+            segment = segment.repeat_interleave(n_layers, dim=0)
+            padding_mask = padding_mask.repeat_interleave(n_layers, dim=0)
+        elif self.kind in ("attention", "lastlayer_segment"):
+            h = h[:, self.layer_index]
         else:
             w = F.softmax(self.layer_logits, dim=0)
-            h = (b["hidden"] * w.view(1, -1, 1, 1)).sum(dim=1)
+            h = (h * w.view(1, -1, 1, 1)).sum(dim=1)
         h = self.project(h)
         if self.kind in ("segment_multilayer", "lastlayer_segment"):
-            h = h + self.seg_embedding(b["segment"])
-        padding_mask = ~b["mask"].bool()
+            h = h + self.seg_embedding(segment)
         # Each query attends to all selected token locations; neither sees the true label.
         zE, attE = self.attnE(
             self.qE.expand(h.size(0), -1, -1),
@@ -72,6 +86,13 @@ class Probe(nn.Module):
             key_padding_mask=padding_mask,
             need_weights=return_attn,
         )
+        if self.pool_before_mixing:
+            w = F.softmax(self.layer_logits, dim=0).view(1, -1, 1, 1)
+            zE = (zE.unflatten(0, (batch_size, n_layers)) * w).sum(dim=1)
+            zB = (zB.unflatten(0, (batch_size, n_layers)) * w).sum(dim=1)
+            if return_attn:
+                attE = (attE.unflatten(0, (batch_size, n_layers)) * w).sum(dim=1)
+                attB = (attB.unflatten(0, (batch_size, n_layers)) * w).sum(dim=1)
         le = self.exist_head(zE[:, 0, :]).squeeze(-1)
         lb = self.breach_head(zB[:, 0, :]).squeeze(-1)
         return (le, lb, {"exist": attE, "breach": attB}) if return_attn else (le, lb)

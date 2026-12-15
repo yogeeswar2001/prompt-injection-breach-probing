@@ -107,6 +107,19 @@ The layer-depth experiment fits the same segment-aware attention probe at layers
 
 To schedule independent jobs, submit the command once with `--ablation layer-depth` and once with `--ablation joint-training`. Each job uses one GPU. Results, training histories, and resumable completed fits are stored under `<run-dir>/ablations/<ablation>/`. Full runs use three seeds and pilot runs use one.
 
+## Compare early and late layer fusion on Cook
+
+Reuse the same completed activation cache and labels:
+
+```bash
+sbatch --partition=gtx cluster/cook.sbatch ablate \
+  --run-dir runs/full_2a7f9a3c0cff --ablation layer-fusion
+```
+
+The control mixes the four cached layers at each token before attention pooling. The pool-first variant runs the same shared projection, segment embeddings, and attention heads on each layer separately, then mixes the pooled summaries before classification. Both train with the same joint loss and select checkpoints by validation breach average precision. The full run fits both variants across three seeds on one GPU.
+
+Results and resumable fits go under `<run-dir>/ablations/layer-fusion/`. Compare held-out breach AUROC and `breach_AUPRC` in `results_summary.csv` and compare paired seeds in `results_by_seed.csv`. The existing `--ablation both` command still runs the layer-depth and joint-training experiments.
+
 ## Run on Colab
 
 Select a GPU runtime with at least 18 GiB of VRAM for the default judge. From the project directory:

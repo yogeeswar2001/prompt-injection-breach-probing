@@ -98,7 +98,11 @@ def fit(
 
     def build_probe(spec):
         return Probe(
-            spec["kind"], hidden_size, n_layers, layer_index=spec.get("layer_index", -1)
+            spec["kind"],
+            hidden_size,
+            n_layers,
+            layer_index=spec.get("layer_index", -1),
+            pool_before_mixing=spec.get("pool_before_mixing", False),
         ).to(device)
 
     def train_probe(spec, seed):

@@ -237,8 +237,10 @@ def main():
         "--run-dir", type=Path, help="Completed run directory for the ablate stage"
     )
     parser.add_argument(
-        "--ablation", choices=["both", "layer-depth", "joint-training"], default="both",
-        help="Probe comparisons to run during the ablate stage",
+        "--ablation",
+        choices=["both", "layer-depth", "joint-training", "layer-fusion"],
+        default="both",
+        help="Probe comparison to run (both means layer-depth and joint-training)",
     )
     parser.add_argument("--mode", choices=["pilot", "full"], default="pilot")
     parser.add_argument("--victim", default="Qwen/Qwen2.5-0.5B-Instruct")

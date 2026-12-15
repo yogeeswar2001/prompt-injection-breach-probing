@@ -21,6 +21,13 @@ ABLATIONS = {
         "multilayer_joint": {"kind": "segment_multilayer"},
         "multilayer_breach_only": {"kind": "segment_multilayer", "joint": False},
     },
+    "layer-fusion": {
+        "mix_before_pooling": {"kind": "segment_multilayer"},
+        "pool_before_mixing": {
+            "kind": "segment_multilayer",
+            "pool_before_mixing": True,
+        },
+    },
 }
 
 
@@ -68,8 +75,9 @@ def run_ablations(run_dir: Path, selection: str, device: str):
         raise RuntimeError("CUDA unavailable. Submit with the Cook GPU launcher or specify --device cpu.")
 
     samples, full = load_completed_run(run_dir)
-    experiments = ABLATIONS if selection == "both" else {selection: ABLATIONS[selection]}
-    for name, variants in experiments.items():
+    experiments = ("layer-depth", "joint-training") if selection == "both" else (selection,)
+    for name in experiments:
+        variants = ABLATIONS[name]
         output_dir = run_dir / "ablations" / name
         output_dir.mkdir(parents=True, exist_ok=True)
         with FileLock(str(output_dir / ".fit.lock"), timeout=0):
